@@ -207,12 +207,14 @@ tokio::task_local! {
 }
 
 pub(crate) async fn check_mail_attempt(
+    user: &str,
+    pass: &str,
     verify: impl std::future::Future<Output = VerifyOutcome>,
 ) -> VerifyOutcome {
     let Ok(peer) = MAIL_PEER.try_with(|ip| *ip) else {
         return verify.await;
     };
-    let Reservation::Granted(slot) = try_reserve(FailureKey::Peer(peer_bucket(peer))) else {
+    let Reservation::Granted(slot) = try_reserve(failure_key(peer, user, pass)) else {
         return VerifyOutcome::Busy;
     };
     let outcome = verify.await;
@@ -726,7 +728,7 @@ mod tests {
         let peer: IpAddr = "192.0.2.61".parse().unwrap();
         let key = FailureKey::Peer(peer_bucket(peer));
         clear_peer_failures(key);
-        let attempt = |ip| MAIL_PEER.scope(ip, check_mail_attempt(async { VerifyOutcome::NoMatch }));
+        let attempt = |ip| MAIL_PEER.scope(ip, check_mail_attempt("me@aster.test", "wrong", async { VerifyOutcome::NoMatch }));
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             for _ in 0..PEER_FAIL_LIMIT {
                 assert!(matches!(attempt(peer).await, VerifyOutcome::NoMatch));
@@ -814,6 +816,76 @@ mod tests {
         }
         assert_eq!(waiter.await.unwrap(), Some(StatusCode::TOO_MANY_REQUESTS));
         clear_peer_failures(peer);
+    }
+
+    fn mail_attempt(
+        peer: IpAddr,
+        user: &str,
+        pass: &str,
+        outcome: fn() -> VerifyOutcome,
+    ) -> VerifyOutcome {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+            MAIL_PEER.scope(peer, check_mail_attempt(user, pass, async move { outcome() })),
+        )
+    }
+
+    #[test]
+    fn mail_failures_on_one_credential_do_not_block_another_on_loopback() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let stale = failure_key(local, "me@aster.test", "removed-password-2");
+        let good = failure_key(local, "me@aster.test", "current-password-2");
+        clear_peer_failures(stale);
+        clear_peer_failures(good);
+        for _ in 0..PEER_FAIL_LIMIT {
+            let outcome = mail_attempt(local, "me@aster.test", "removed-password-2", || VerifyOutcome::NoMatch);
+            assert!(matches!(outcome, VerifyOutcome::NoMatch));
+        }
+        let outcome = mail_attempt(local, "me@aster.test", "current-password-2", || {
+            VerifyOutcome::Matched("id-1".to_string())
+        });
+        assert!(matches!(outcome, VerifyOutcome::Matched(_)));
+        assert!(!peer_blocked(good));
+        assert!(!peer_blocked(FailureKey::Peer(local)));
+        clear_peer_failures(stale);
+        clear_peer_failures(good);
+    }
+
+    #[test]
+    fn repeated_mail_failures_on_one_credential_block_it_on_loopback() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let local: IpAddr = "::1".parse().unwrap();
+        let key = failure_key(local, "me@aster.test", "removed-password-3");
+        clear_peer_failures(key);
+        for _ in 0..PEER_FAIL_LIMIT {
+            let outcome = mail_attempt(local, "me@aster.test", "removed-password-3", || VerifyOutcome::NoMatch);
+            assert!(matches!(outcome, VerifyOutcome::NoMatch));
+        }
+        assert!(peer_blocked(key));
+        let outcome = mail_attempt(local, "me@aster.test", "removed-password-3", || {
+            VerifyOutcome::Matched("id-1".to_string())
+        });
+        assert!(matches!(outcome, VerifyOutcome::Busy));
+        clear_peer_failures(key);
+    }
+
+    #[test]
+    fn mail_failures_from_a_remote_peer_are_still_counted_per_peer() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer: IpAddr = "192.0.2.81".parse().unwrap();
+        let key = FailureKey::Peer(peer_bucket(peer));
+        clear_peer_failures(key);
+        for n in 0..PEER_FAIL_LIMIT {
+            let pass = format!("guess-password-{n}");
+            let outcome = mail_attempt(peer, "me@aster.test", &pass, || VerifyOutcome::NoMatch);
+            assert!(matches!(outcome, VerifyOutcome::NoMatch));
+        }
+        assert!(peer_blocked(key));
+        let outcome = mail_attempt(peer, "me@aster.test", "another-password", || {
+            VerifyOutcome::Matched("id-1".to_string())
+        });
+        assert!(matches!(outcome, VerifyOutcome::Busy));
+        clear_peer_failures(key);
     }
 
     async fn sign_in(auth: &Arc<JmapAuth>, peer: &str, user: &str, pass: &str) -> Result<String, StatusCode> {
